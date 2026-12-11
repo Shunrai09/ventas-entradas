@@ -1,0 +1,7 @@
+Sala 6127db50-b032-470d-a68b-7e6485a67c08: máximo de accesos vigentes 0 / capacidad 1
+Sala c714f3aa-fe45-417d-9c0c-56d7888cc345: máximo de accesos vigentes 0 / capacidad 1000
+Sala 11111111-1111-4111-8111-111111111111: máximo de accesos vigentes 100 / capacidad 100
+Asientos con más de una entrada: 0
+Compras PENDING con la reserva vencida: 0
+Muestras tomadas: 618
+Invariantes OK

@@ -1,0 +1,591 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Ventas-Entradas: venta de entradas de un partido del Mundial con sala de espera virtual.
+  REST API + Lambda (arm64) + SQS con DLQ + AWS WAF + alarmas. PostgreSQL detrás de RDS Proxy
+  (la VPC, el proxy y el secreto ya existen y se pasan como parámetros).
+
+# Despliegue (lo hace el autor, con sus credenciales):
+#   sam build && sam deploy --guided
+# El código de las tres funciones es el mismo paquete (backend/), con handlers distintos.
+
+Parameters:
+  VpcSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subredes privadas con salida (NAT o endpoints) hacia SQS, Secrets Manager y Cognito
+  LambdaSecurityGroupIds:
+    Type: List<AWS::EC2::SecurityGroup::Id>
+    Description: Grupos de seguridad de las Lambdas, con acceso al puerto 5432 de RDS Proxy
+  DbProxyEndpoint:
+    Type: String
+    Description: Endpoint de RDS Proxy
+  DbSecretArn:
+    Type: String
+    Description: Secreto de Secrets Manager con username y password de la base
+  DbName:
+    Type: String
+    Default: ventas
+  CognitoUserPoolId:
+    Type: String
+    Description: User pool con los grupos fan y admin
+  CognitoAppClientId:
+    Type: String
+    Description: App client; el aud del ID token que envía el cliente
+  ApiProvisionedConcurrency:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: Concurrencia aprovisionada de la API para la apertura de la venta (0 = sin ella)
+  WaitingRoomDefaultCapacity:
+    Type: Number
+    Default: 1000
+    Description: Capacidad de una sala nueva; una sala existente se ajusta en waiting_rooms
+  WaitingRoomAccessTtlSeconds:
+    Type: Number
+    Default: 120
+  PollNearSeconds:
+    Type: Number
+    Default: 3
+  PollMidSeconds:
+    Type: Number
+    Default: 15
+  PollFarSeconds:
+    Type: Number
+    Default: 60
+  CorsAllowedOrigin:
+    Type: String
+    Default: "https://example.com"
+    Description: Origen del frontend (lista explícita, nunca *)
+  MonitoredMatchId:
+    Type: String
+    Default: 11111111-1111-4111-8111-111111111111
+    Description: Partido en venta, para la alarma de admisión detenida
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Correo para las alarmas (vacío = sin suscripción)
+
+Conditions:
+  HasProvisionedConcurrency: !Not [!Equals [!Ref ApiProvisionedConcurrency, 0]]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    CodeUri: backend/
+    Tracing: Active
+    VpcConfig:
+      SubnetIds: !Ref VpcSubnetIds
+      SecurityGroupIds: !Ref LambdaSecurityGroupIds
+    Environment:
+      Variables:
+        APP_ENV: prod
+        DB_SECRET_ARN: !Ref DbSecretArn
+        DB_HOST: !Ref DbProxyEndpoint
+        DB_NAME: !Ref DbName
+        DB_SSLMODE: require
+        DB_POOL_MIN_SIZE: "1"
+        DB_POOL_MAX_SIZE: "2"
+        PAYMENTS_QUEUE_URL: !Ref PaymentsQueue
+        JWT_ISSUER: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}"
+        JWT_AUDIENCE: !Ref CognitoAppClientId
+        JWT_JWKS_URL: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}/.well-known/jwks.json"
+        WAITING_ROOM_DEFAULT_CAPACITY: !Ref WaitingRoomDefaultCapacity
+        WAITING_ROOM_ACCESS_TTL_SECONDS: !Ref WaitingRoomAccessTtlSeconds
+        POLL_NEAR_SECONDS: !Ref PollNearSeconds
+        POLL_MID_SECONDS: !Ref PollMidSeconds
+        POLL_FAR_SECONDS: !Ref PollFarSeconds
+        TICK_INTERVAL_SECONDS: "1"
+        CORS_ALLOWED_ORIGINS: !Ref CorsAllowedOrigin
+        POWERTOOLS_SERVICE_NAME: ventas-entradas
+        POWERTOOLS_METRICS_NAMESPACE: VentasEntradas
+        POWERTOOLS_LOG_LEVEL: INFO
+
+Resources:
+  # --- Colas (contracts/queue-events.md) -------------------------------------------------------
+  PaymentsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: payments-dlq
+      MessageRetentionPeriod: 1209600 # 14 días
+      SqsManagedSseEnabled: true
+
+  PaymentsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: payments
+      VisibilityTimeout: 180 # 6 x 30 s del consumidor
+      MessageRetentionPeriod: 345600 # 4 días
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt PaymentsDLQ.Arn
+        maxReceiveCount: 3
+
+  # --- REST API (research R16 y R21) -----------------------------------------------------------
+  VentasApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      TracingEnabled: true
+      EndpointConfiguration:
+        Type: REGIONAL
+      Cors:
+        AllowOrigin: !Sub "'${CorsAllowedOrigin}'"
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Authorization,Content-Type,Idempotency-Key,X-Correlation-ID'"
+        MaxAge: "'600'"
+      MethodSettings:
+        # Etapa: 8 000 peticiones/s con ráfaga de 4 000.
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          ThrottlingRateLimit: 8000
+          ThrottlingBurstLimit: 4000
+          MetricsEnabled: true
+        - ResourcePath: "/~1v1~1matches~1{matchId}~1turns"
+          HttpMethod: POST
+          ThrottlingRateLimit: 3000
+          ThrottlingBurstLimit: 3000
+        - ResourcePath: "/~1v1~1matches~1{matchId}~1turns~1{turnId}"
+          HttpMethod: GET
+          ThrottlingRateLimit: 5000
+          ThrottlingBurstLimit: 2500
+        - ResourcePath: "/~1v1~1matches~1{matchId}~1reservations"
+          HttpMethod: POST
+          ThrottlingRateLimit: 300
+          ThrottlingBurstLimit: 300
+        - ResourcePath: "/~1v1~1reservations~1{reservationId}~1purchases"
+          HttpMethod: POST
+          ThrottlingRateLimit: 200
+          ThrottlingBurstLimit: 200
+        - ResourcePath: "/~1v1~1reservations~1{reservationId}"
+          HttpMethod: GET
+          ThrottlingRateLimit: 500
+          ThrottlingBurstLimit: 250
+        - ResourcePath: "/~1v1~1reservations"
+          HttpMethod: GET
+          ThrottlingRateLimit: 500
+          ThrottlingBurstLimit: 250
+        - ResourcePath: "/~1v1~1purchases~1{purchaseId}"
+          HttpMethod: GET
+          ThrottlingRateLimit: 500
+          ThrottlingBurstLimit: 250
+        - ResourcePath: "/~1v1~1purchases"
+          HttpMethod: GET
+          ThrottlingRateLimit: 500
+          ThrottlingBurstLimit: 250
+        - ResourcePath: "/~1v1~1matches~1{matchId}~1turns"
+          HttpMethod: GET
+          ThrottlingRateLimit: 500
+          ThrottlingBurstLimit: 250
+      # Errores de API Gateway como Problem Details (contracts/http-api.md).
+      GatewayResponses:
+        THROTTLED:
+          StatusCode: 429
+          ResponseParameters:
+            Headers:
+              Retry-After: "'1'"
+              Content-Type: "'application/problem+json'"
+          ResponseTemplates:
+            application/json: >-
+              {"type":"/problems/rate-limited","title":"Demasiadas peticiones","status":429,
+              "detail":"Se superó el límite de peticiones. Reintente después de Retry-After.",
+              "instance":"$context.path","next_step":"Reintentar después de Retry-After.",
+              "correlation_id":"$context.requestId"}
+        WAF_FILTERED:
+          StatusCode: 403
+          ResponseParameters:
+            Headers:
+              Content-Type: "'application/problem+json'"
+          ResponseTemplates:
+            application/json: >-
+              {"type":"/problems/forbidden","title":"Sin permiso","status":403,
+              "detail":"La petición fue bloqueada.","instance":"$context.path",
+              "next_step":"Ninguno.","correlation_id":"$context.requestId"}
+        ACCESS_DENIED:
+          StatusCode: 403
+          ResponseParameters:
+            Headers:
+              Content-Type: "'application/problem+json'"
+          ResponseTemplates:
+            application/json: >-
+              {"type":"/problems/forbidden","title":"Sin permiso","status":403,
+              "detail":"Acceso denegado.","instance":"$context.path","next_step":"Ninguno.",
+              "correlation_id":"$context.requestId"}
+        DEFAULT_5XX:
+          ResponseParameters:
+            Headers:
+              Content-Type: "'application/problem+json'"
+              Retry-After: "'2'"
+          ResponseTemplates:
+            application/json: >-
+              {"type":"/problems/service-unavailable","title":"Servicio no disponible temporalmente",
+              "status":503,"detail":"Reintente más tarde.","instance":"$context.path",
+              "next_step":"Reintentar después de Retry-After.",
+              "correlation_id":"$context.requestId"}
+
+  # --- Funciones -------------------------------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: API HTTP (FastAPI + Mangum)
+      Handler: app.handlers.api.handler
+      MemorySize: 1024
+      Timeout: 10
+      ReservedConcurrentExecutions: 400
+      AutoPublishAlias: live
+      ProvisionedConcurrencyConfig: !If
+        - HasProvisionedConcurrency
+        - ProvisionedConcurrentExecutions: !Ref ApiProvisionedConcurrency
+        - !Ref AWS::NoValue
+      Policies:
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref DbSecretArn
+      Events:
+        Health:
+          Type: Api
+          Properties: { RestApiId: !Ref VentasApi, Path: /v1/health, Method: GET }
+        JoinTurn:
+          Type: Api
+          Properties: { RestApiId: !Ref VentasApi, Path: "/v1/matches/{matchId}/turns", Method: POST }
+        ListTurns:
+          Type: Api
+          Properties: { RestApiId: !Ref VentasApi, Path: "/v1/matches/{matchId}/turns", Method: GET }
+        GetTurn:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VentasApi
+            Path: "/v1/matches/{matchId}/turns/{turnId}"
+            Method: GET
+        HoldSeats:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VentasApi
+            Path: "/v1/matches/{matchId}/reservations"
+            Method: POST
+        GetReservation:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VentasApi
+            Path: "/v1/reservations/{reservationId}"
+            Method: GET
+        ListReservations:
+          Type: Api
+          Properties: { RestApiId: !Ref VentasApi, Path: /v1/reservations, Method: GET }
+        RequestPurchase:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VentasApi
+            Path: "/v1/reservations/{reservationId}/purchases"
+            Method: POST
+        GetPurchase:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VentasApi
+            Path: "/v1/purchases/{purchaseId}"
+            Method: GET
+        ListPurchases:
+          Type: Api
+          Properties: { RestApiId: !Ref VentasApi, Path: /v1/purchases, Method: GET }
+
+  TickerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Admisión de la sala, vencimientos, relé del outbox y limpieza (cada 1 s)
+      Handler: app.handlers.ticker.handler
+      MemorySize: 512
+      Timeout: 70
+      ReservedConcurrentExecutions: 1
+      Policies:
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref DbSecretArn
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt PaymentsQueue.QueueName
+      Events:
+        EveryMinute:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+            RetryPolicy:
+              MaximumRetryAttempts: 0
+
+  PaymentsConsumerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Cobros y reembolsos (SQS payments)
+      Handler: app.handlers.payments_consumer.handler
+      MemorySize: 512
+      Timeout: 30
+      Policies:
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref DbSecretArn
+      Events:
+        Payments:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PaymentsQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 30
+
+  # --- AWS WAF (research R15; Complexity Tracking) ---------------------------------------------
+  ApiWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: ventas-entradas-api
+      Scope: REGIONAL
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: ventas-entradas-api
+      CustomResponseBodies:
+        RateLimited:
+          ContentType: APPLICATION_JSON
+          Content: >-
+            {"type":"/problems/rate-limited","title":"Demasiadas peticiones","status":429,
+            "detail":"Se superó el límite de peticiones por usuario o por IP.",
+            "next_step":"Reintentar después de Retry-After."}
+      Rules:
+        - Name: rate-per-user
+          Priority: 1
+          Action:
+            Block:
+              CustomResponse:
+                ResponseCode: 429
+                CustomResponseBodyKey: RateLimited
+                ResponseHeaders:
+                  - Name: Retry-After
+                    Value: "30"
+          Statement:
+            RateBasedStatement:
+              Limit: 300
+              EvaluationWindowSec: 300
+              AggregateKeyType: CUSTOM_KEYS
+              CustomKeys:
+                - Header:
+                    Name: authorization
+                    TextTransformations:
+                      - Priority: 0
+                        Type: NONE
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: rate-per-user
+        - Name: rate-per-ip
+          Priority: 2
+          Action:
+            Block:
+              CustomResponse:
+                ResponseCode: 429
+                CustomResponseBodyKey: RateLimited
+                ResponseHeaders:
+                  - Name: Retry-After
+                    Value: "30"
+          Statement:
+            RateBasedStatement:
+              Limit: 2000
+              EvaluationWindowSec: 300
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: rate-per-ip
+
+  ApiWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    DependsOn: VentasApiprodStage
+    Properties:
+      ResourceArn: !Sub "arn:aws:apigateway:${AWS::Region}::/restapis/${VentasApi}/stages/prod"
+      WebACLArn: !GetAtt ApiWebAcl.Arn
+
+  # --- Alarmas (research R18) ------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: ventas-entradas-alarmas
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  DlqNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ventas-entradas-dlq-con-mensajes
+      AlarmDescription: Hay mensajes de pago agotados en payments-dlq
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt PaymentsDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  AdmissionStalledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ventas-entradas-admision-detenida
+      AlarmDescription: >-
+        Hay aficionados esperando, lugares libres y ningún admitido durante 60 s
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      Metrics:
+        - Id: stalled
+          Expression: "IF(waiting > 0 AND admitted < capacity AND admissions == 0, 1, 0)"
+          Label: AdmisionDetenida
+          ReturnData: true
+        - Id: waiting
+          ReturnData: false
+          MetricStat:
+            Stat: Maximum
+            Period: 60
+            Metric:
+              Namespace: VentasEntradas
+              MetricName: TurnsWaiting
+              Dimensions:
+                - { Name: service, Value: ventas-entradas }
+                - { Name: match_id, Value: !Ref MonitoredMatchId }
+        - Id: admitted
+          ReturnData: false
+          MetricStat:
+            Stat: Maximum
+            Period: 60
+            Metric:
+              Namespace: VentasEntradas
+              MetricName: TurnsAdmitted
+              Dimensions:
+                - { Name: service, Value: ventas-entradas }
+                - { Name: match_id, Value: !Ref MonitoredMatchId }
+        - Id: capacity
+          ReturnData: false
+          MetricStat:
+            Stat: Maximum
+            Period: 60
+            Metric:
+              Namespace: VentasEntradas
+              MetricName: RoomCapacity
+              Dimensions:
+                - { Name: service, Value: ventas-entradas }
+                - { Name: match_id, Value: !Ref MonitoredMatchId }
+        - Id: admissions
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 60
+            Metric:
+              Namespace: VentasEntradas
+              MetricName: AdmissionsPerCycle
+              Dimensions:
+                - { Name: service, Value: ventas-entradas }
+                - { Name: match_id, Value: !Ref MonitoredMatchId }
+
+  AdmissionLastSuccessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ventas-entradas-admision-sin-exito
+      AlarmDescription: >-
+        Respaldo: más de 60 s sin un ciclo de admisión exitoso, o el ticker dejó de emitir
+      EvaluationPeriods: 1
+      Threshold: 60
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+      Metrics:
+        - Id: age
+          Expression: "FILL(raw, 9999)"
+          Label: AdmissionLastSuccessAge
+          ReturnData: true
+        - Id: raw
+          ReturnData: false
+          MetricStat:
+            Stat: Maximum
+            Period: 60
+            Metric:
+              Namespace: VentasEntradas
+              MetricName: AdmissionLastSuccessAge
+              Dimensions:
+                - { Name: service, Value: ventas-entradas }
+
+  OutboxLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ventas-entradas-outbox-atrasado
+      AlarmDescription: El evento más viejo del outbox lleva más de 30 s sin publicarse
+      Namespace: VentasEntradas
+      MetricName: OutboxOldestAgeSeconds
+      Dimensions:
+        - { Name: service, Value: ventas-entradas }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 30
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ventas-entradas-api-5xx
+      AlarmDescription: Más del 1 % de las peticiones de la API terminan en 5xx (SC-009)
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      Metrics:
+        - Id: rate
+          Expression: "IF(requests > 0, 100 * errors / requests, 0)"
+          Label: Porcentaje5xx
+          ReturnData: true
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 60
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: 5XXError
+              Dimensions:
+                - { Name: ApiName, Value: !Sub "${AWS::StackName}-api" }
+                - { Name: Stage, Value: prod }
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 60
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - { Name: ApiName, Value: !Sub "${AWS::StackName}-api" }
+                - { Name: Stage, Value: prod }
+
+Outputs:
+  ApiUrl:
+    Description: URL base de la API (las rutas empiezan con /v1)
+    Value: !Sub "https://${VentasApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+  PaymentsQueueUrl:
+    Value: !Ref PaymentsQueue
+  PaymentsDlqUrl:
+    Value: !Ref PaymentsDLQ
+  WebAclArn:
+    Value: !GetAtt ApiWebAcl.Arn
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic

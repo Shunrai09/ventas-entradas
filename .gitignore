@@ -1,1 +1,36 @@
+# Enunciado del caso: no se publica
 referencia/
+
+# Configuración local y claves de desarrollo
+.env
+.env.*
+!.env.example
+.dev-keys/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# AWS SAM
+.aws-sam/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.angular/
+
+# Editores y sistema operativo
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*.log

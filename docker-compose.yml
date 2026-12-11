@@ -1,0 +1,192 @@
+# Entorno local de Ventas-Entradas.
+#   docker compose up                              db, migrate, sqs, sqs-ui, api, payments-consumer
+#                                                  y ticker
+#   docker compose --profile test run --rm tests   pruebas en Linux contra db y sqs
+#   docker compose --profile load up locust        carga a escala reducida (http://localhost:8089)
+# Las credenciales de este archivo son solo de desarrollo. La configuración que no depende de la red
+# de compose se puede cambiar desde un .env en la raíz (ver .env.example).
+
+name: ventas-entradas
+
+# Configuración común de los procesos del backend. Las direcciones usan los nombres de los
+# servicios de compose; el endpoint de SQS se pasa por variable de entorno, como en AWS.
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql://ventas:ventas_dev@db:5432/ventas
+  DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-1}
+  DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
+  SQS_ENDPOINT_URL: http://sqs:9324
+  PAYMENTS_QUEUE_URL: http://sqs:9324/000000000000/payments
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+  # ElasticMQ no valida credenciales, pero boto3 exige algún valor.
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  JWT_ISSUER: ${JWT_ISSUER:-ventas-entradas-local}
+  JWT_AUDIENCE: ${JWT_AUDIENCE:-ventas-entradas-api}
+  JWT_PUBLIC_KEY_FILE: /run/dev-keys/jwt_public.pem
+  WAITING_ROOM_DEFAULT_CAPACITY: ${WAITING_ROOM_DEFAULT_CAPACITY:-1000}
+  WAITING_ROOM_ACCESS_TTL_SECONDS: ${WAITING_ROOM_ACCESS_TTL_SECONDS:-120}
+  POLL_NEAR_SECONDS: ${POLL_NEAR_SECONDS:-3}
+  POLL_MID_SECONDS: ${POLL_MID_SECONDS:-15}
+  POLL_FAR_SECONDS: ${POLL_FAR_SECONDS:-60}
+  POLL_NEAR_POSITION: ${POLL_NEAR_POSITION:-1000}
+  POLL_MID_POSITION: ${POLL_MID_POSITION:-10000}
+  TICK_INTERVAL_SECONDS: ${TICK_INTERVAL_SECONDS:-1}
+  GATEWAY_SLOW_DELAY_SECONDS: ${GATEWAY_SLOW_DELAY_SECONDS:-5}
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:4200}
+  POWERTOOLS_SERVICE_NAME: ventas-entradas
+  POWERTOOLS_LOG_LEVEL: ${POWERTOOLS_LOG_LEVEL:-INFO}
+  POWERTOOLS_METRICS_NAMESPACE: VentasEntradas
+  POWERTOOLS_TRACE_DISABLED: "true"
+
+# La misma imagen (etapa runtime) para la API, el ticker y el consumidor de pagos.
+x-backend-runtime: &backend-runtime
+  build:
+    context: ./backend
+    target: runtime
+  image: ventas-entradas-backend:runtime
+  init: true
+  restart: unless-stopped
+  volumes:
+    - ./.dev-keys:/run/dev-keys:ro
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    sqs:
+      condition: service_started
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ventas
+      POSTGRES_PASSWORD: ventas_dev
+      POSTGRES_DB: ventas
+    # Corta las transacciones que quedan abiertas sin actividad (plan.md, Timeouts).
+    command: ["postgres", "-c", "idle_in_transaction_session_timeout=5s"]
+    ports:
+      - "5433:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ventas -d ventas"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  # Aplica las migraciones pendientes, carga los datos iniciales (idempotentes) y termina. La sala
+  # nueva toma la capacidad y la vigencia por defecto; una sala existente no se toca.
+  migrate:
+    image: ghcr.io/amacneil/dbmate:2
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        dbmate --no-dump-schema --wait up &&
+        psql "$$DATABASE_URL" -q
+        -v room_capacity="$$WAITING_ROOM_DEFAULT_CAPACITY"
+        -v access_ttl="$$WAITING_ROOM_ACCESS_TTL_SECONDS"
+        -f /db/seed/seed.sql
+    environment:
+      DATABASE_URL: postgres://ventas:ventas_dev@db:5432/ventas?sslmode=disable
+      DBMATE_MIGRATIONS_DIR: /db/migrations
+      WAITING_ROOM_DEFAULT_CAPACITY: ${WAITING_ROOM_DEFAULT_CAPACITY:-1000}
+      WAITING_ROOM_ACCESS_TTL_SECONDS: ${WAITING_ROOM_ACCESS_TTL_SECONDS:-120}
+    volumes:
+      - ./backend/migrations:/db/migrations:ro
+      - ./backend/seed:/db/seed:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  # API de SQS en el puerto 9324.
+  sqs:
+    image: softwaremill/elasticmq-native:1.7.1
+    ports:
+      - "9324:9324"
+    volumes:
+      - ./infra/elasticmq.conf:/opt/elasticmq.conf:ro
+
+  # Interfaz web de ElasticMQ en el puerto 9325. Desde la versión 1.7 es una imagen aparte; se fija
+  # por digest porque no publica etiquetas de versión estables.
+  sqs-ui:
+    image: softwaremill/elasticmq-ui@sha256:549f467ed95d7465cb471b43cd01a8691f5ac0fa5debc0d49ba65a73341c07fb
+    environment:
+      SQS_ENDPOINT: http://sqs:9324
+      AWS_REGION: us-east-1
+    ports:
+      - "9325:3000"
+    depends_on:
+      sqs:
+        condition: service_started
+
+  api:
+    <<: *backend-runtime
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *backend-env
+      # En Lambda cada contenedor atiende una petición y usa 1 o 2 conexiones. Aquí un solo
+      # proceso de uvicorn atiende muchas a la vez, así que necesita un pool más grande.
+      DB_POOL_MAX_SIZE: "20"
+    ports:
+      - "8000:8000"
+
+  # Sondea la cola payments e invoca el mismo handler que la Lambda (research R25).
+  payments-consumer:
+    <<: *backend-runtime
+    command: ["python", "scripts/local_sqs_poller.py"]
+    environment:
+      <<: *backend-env
+
+  # Admisión de la sala, vencimientos y relé del outbox: el mismo código que la Lambda, en bucle.
+  ticker:
+    <<: *backend-runtime
+    command: ["python", "-m", "app.handlers.ticker"]
+    environment:
+      <<: *backend-env
+
+  # Pruebas y puerta de calidad en Linux, con el código montado desde ./backend. ./contracts se
+  # monta en /contracts para que ../contracts/openapi.json sea la misma ruta que en el host.
+  tests:
+    build:
+      context: ./backend
+      target: dev
+    image: ventas-entradas-backend:dev
+    profiles: ["test"]
+    working_dir: /app
+    command: ["pytest"]
+    environment:
+      <<: *backend-env
+      PAYMENTS_QUEUE_URL: http://sqs:9324/000000000000/payments-test
+    volumes:
+      - ./backend:/app
+      - ./contracts:/contracts
+    depends_on:
+      db:
+        condition: service_healthy
+      sqs:
+        condition: service_started
+
+  # Carga a escala reducida (research R20): interfaz en http://localhost:8089.
+  locust:
+    build:
+      context: ./backend
+      target: load
+    image: ventas-entradas-backend:load
+    profiles: ["load"]
+    command: ["locust", "-f", "tests/load/locustfile.py", "--host", "http://api:8000"]
+    environment:
+      JWT_ISSUER: ${JWT_ISSUER:-ventas-entradas-local}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-ventas-entradas-api}
+      DEV_KEYS_DIR: /run/dev-keys
+    volumes:
+      - ./.dev-keys:/run/dev-keys:ro
+    ports:
+      - "8089:8089"
+    depends_on:
+      api:
+        condition: service_started
+
+volumes:
+  db-data:

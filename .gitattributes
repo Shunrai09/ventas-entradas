@@ -1,0 +1,11 @@
+# Fin de línea LF en todos los archivos de texto, también en Windows: los mismos archivos se usan
+# en los contenedores Linux.
+* text=auto eol=lf
+
+# Binarios
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
