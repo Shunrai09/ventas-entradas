@@ -1,26 +1,31 @@
 <!--
 Sync Impact Report
 ==================
-Cambio de versión: plantilla sin versionar → 1.0.0 (adopción inicial)
-Principios (todos nuevos; reemplazan los marcadores de la plantilla):
-  [PRINCIPLE_1_NAME] → I. Cero sobreventa y consistencia transaccional (NO NEGOCIABLE)
-  [PRINCIPLE_2_NAME] → II. Reserva temporal de asientos (300 s)
-  [PRINCIPLE_3_NAME] → III. Idempotencia y resiliencia
-  [PRINCIPLE_4_NAME] → IV. Contrato de API primero
-  [PRINCIPLE_5_NAME] → V. Seguridad por defecto
-  (añadido)          → VI. Observabilidad
-  (añadido)          → VII. Capas, tipado y simplicidad
-  (añadido)          → VIII. Pruebas que demuestran los invariantes
-Secciones añadidas:
-  [SECTION_2_NAME] → Restricciones técnicas
-  [SECTION_3_NAME] → Flujo de trabajo de desarrollo
-  Gobernanza completada (enmiendas, versionado, revisión de cumplimiento)
+Cambio de versión: 1.0.0 → 1.1.0 (MINOR: se añade un principio y se amplían secciones; no se
+elimina ni se debilita ninguna regla existente)
+Principios añadidos:
+  (nuevo) → IX. Gestión de demanda y sala de espera virtual
+Principios modificados (ampliados, sin cambio de título):
+  V. Seguridad por defecto: 403 cubre también "sin acceso vigente de la sala"; validación del
+     acceso en el backend; la sala complementa el throttling.
+  VI. Observabilidad: métricas de la sala y alarma de admisión detenida.
+  VII. Capas, tipado y simplicidad: los procesos programados (expiración y admisión) son
+     adaptadores delgados.
+  VIII. Pruebas que demuestran los invariantes: pruebas mínimas de la sala y vencimiento del
+     acceso manipulando la base.
+  Principios I, II, III y IV: sin cambios de texto.
+Secciones modificadas:
+  Contexto de diseño: 1 000 accesos simultáneos como valor inicial.
+  Restricciones técnicas: sala de espera, IaC, ejecución local y configuración.
+  Flujo de trabajo de desarrollo: el README incluye el análisis de capacidad de la sala.
+  Gobernanza: el rango de principios que admiten desviaciones pasa a II–IX.
 Secciones eliminadas: ninguna
 Plantillas dependientes: no se modifican en este comando (leen la constitución al ejecutarse).
-  plan-template.md usa "Constitution Check" y "Complexity Tracking", referenciados en Gobernanza.
-  tasks-template.md usa las fases Setup/Foundational/User Story/Polish, referenciadas en el flujo.
+Impacto en especificaciones en curso:
+  specs/001-venta-entradas-mundial/spec.md ya incluye la sala (Historia 5, FR-030 a FR-037) y es
+  coherente con el Principio IX: plazo de acceso de 2 minutos (FR-034), capacidad configurable
+  (FR-031), un turno por usuario (FR-032) y comprar exige reserva activa, no acceso (FR-030).
 TODOs diferidos: ninguno
-Nota: la petición decía "siete principios" pero enumeró ocho; se adoptaron los ocho.
 -->
 
 # Constitución de Ventas-Entradas
@@ -32,7 +37,9 @@ MAY de RFC 2119. Cada regla DEBE poder comprobarse con una prueba, una revisión
 la plantilla SAM, o un comando de la puerta de calidad.
 
 Contexto de diseño: 200 000 aficionados intentan comprar 40 000 asientos de un partido del
-Mundial en los primeros 10 minutos de la venta.
+Mundial en los primeros 10 minutos de la venta. Como valor inicial de diseño, 1 000 de ellos
+acceden a la vez al proceso de compra y el resto espera en una sala de espera virtual
+(Principio IX).
 
 ### I. Cero sobreventa y consistencia transaccional (NO NEGOCIABLE)
 
@@ -178,8 +185,13 @@ desde el código y comprobado por una prueba no puede desalinearse en silencio d
   admite. El acceso a reservas y compras DEBE verificar que el `sub` del token sea su dueño, salvo
   para `admin` cuando la especificación lo permita explícitamente.
 - 401 DEBE significar "sin token, o token inválido o vencido" e incluir
-  `WWW-Authenticate: Bearer`; 403 DEBE significar "autenticado pero sin el rol requerido o sin ser
-  el dueño". NO DEBEN usarse indistintamente.
+  `WWW-Authenticate: Bearer`; 403 DEBE significar "autenticado pero sin el rol requerido, sin ser
+  el dueño o sin acceso vigente de la sala de espera (Principio IX)". NO DEBEN usarse
+  indistintamente.
+- El acceso al proceso de compra DEBE validarse en el backend contra el estado persistido de la
+  sala de espera (Principio IX); el frontend, los datos enviados por el cliente o un token de
+  acceso no verificado contra la base NO DEBEN bastar. Un acceso es personal: está ligado al `sub`
+  del token y no se transfiere.
 - Todo error DEBE responderse con Problem Details (RFC 9457, `application/problem+json`, campos
   `type`, `title`, `status`, `detail` e `instance`). Las respuestas NO DEBEN contener trazas, SQL,
   rutas internas ni mensajes de excepción; un 500 DEBE devolver un mensaje genérico con el
@@ -192,16 +204,17 @@ desde el código y comprobado por una prueba no puede desalinearse en silencio d
   git y `.env.example` sin valores reales) y Secrets Manager en AWS.
 - CORS DEBE limitarse a una lista explícita de orígenes por entorno; NO DEBE usarse `*`.
 - API Gateway DEBE tener throttling (rate y burst) explícito en la plantilla SAM; el exceso
-  responde 429.
+  responde 429. La sala de espera complementa este throttling y NO DEBE reemplazarlo.
 - Las dependencias DEBEN fijarse con un archivo de bloqueo, y `pip-audit` DEBE terminar sin
   vulnerabilidades conocidas; toda excepción DEBE justificarse en el README.
 
 **Verificación**: pruebas de 401 frente a 403 (sin token, token vencido, rol incorrecto, otro
-dueño); prueba del formato Problem Details, incluido un 500 forzado sin traza; `ruff` con `S608`;
-`pip-audit`; revisión de la plantilla SAM (throttling y CORS).
+dueño, sin acceso vigente de la sala); prueba del formato Problem Details, incluido un 500 forzado
+sin traza; `ruff` con `S608`; `pip-audit`; revisión de la plantilla SAM (throttling y CORS).
 
 **Justificación**: son los mínimos de seguridad de los lineamientos enterprise del caso, y
-activarlos desde el inicio cuesta menos que añadirlos sobre un sistema ya construido.
+activarlos desde el inicio cuesta menos que añadirlos sobre un sistema ya construido. Validar el
+acceso de la sala solo en el cliente permitiría saltarse la fila con un cliente modificado.
 
 ### VI. Observabilidad
 
@@ -215,21 +228,24 @@ activarlos desde el inicio cuesta menos que añadirlos sobre un sistema ya const
   su identificador opaco.
 - El sistema DEBE emitir métricas con Powertools Metrics de latencia, errores, profundidad y
   antigüedad de la cola y de la DLQ, y de eventos de negocio: reservas creadas, vencidas,
-  canceladas y confirmadas, y conflictos de asiento (409).
+  canceladas y confirmadas, y conflictos de asiento (409). DEBE emitir también métricas de la sala
+  de espera: usuarios en espera, accesos vigentes frente a la capacidad, accesos concedidos,
+  accesos vencidos sin uso y tiempo de espera hasta el acceso.
 - Las trazas DEBEN usar X-Ray mediante Powertools Tracer, con `Tracing: Active` en las Lambdas y en
   API Gateway. En local el tracer PUEDE desactivarse por variable de entorno; el formato de los
   logs NO DEBE cambiar.
 - `GET /v1/health` DEBE existir sin autenticación, comprobar la conexión a PostgreSQL y responder
   200 o 503 sin revelar detalles internos.
-- La plantilla SAM DEBERÍA definir una alarma cuando la DLQ tenga mensajes.
+- La plantilla SAM DEBERÍA definir una alarma cuando la DLQ tenga mensajes y otra cuando haya
+  usuarios en espera y lugares libres pero no se concedan accesos durante más de un minuto.
 
 **Verificación**: prueba de que el `correlation_id` de la petición aparece en la respuesta y en el
 mensaje encolado; prueba del endpoint de salud con la base caída (503); revisión de que los logs
-no contienen datos personales.
+no contienen datos personales; revisión de que las métricas de la sala se emiten.
 
 **Justificación**: en un pico de 10 minutos no hay tiempo de reproducir fallas; diagnosticar
 depende de poder seguir una compra concreta y de ver crecer la cola antes de que el sistema
-colapse.
+colapse. Una sala que deja de admitir parece, para el usuario, una caída total del servicio.
 
 ### VII. Capas, tipado y simplicidad
 
@@ -239,8 +255,9 @@ colapse.
     la base.
   - services: reglas de negocio y límites de transacción; NO DEBEN importar FastAPI.
   - repositories: SQL; NO DEBEN contener reglas de negocio ni conocer HTTP.
-- Los handlers de Lambda (Mangum para HTTP y los consumidores de SQS) DEBEN ser adaptadores
-  delgados que delegan en los mismos services.
+- Los handlers de Lambda (Mangum para HTTP, los consumidores de SQS y los procesos programados de
+  expiración y de admisión de la sala) DEBEN ser adaptadores delgados que delegan en los mismos
+  services.
 - `mypy --strict` DEBE pasar sin errores. Cada `# type: ignore` DEBE indicar el código de error y
   justificarse en un comentario.
 - `ruff check` y `ruff format --check` DEBEN pasar sin errores, con la configuración en
@@ -272,8 +289,18 @@ antes de llegar a las pruebas.
     misma respuesta.
   - La misma clave con otro cuerpo responde 422.
   - Un mensaje SQS procesado dos veces produce un solo efecto.
-- Las pruebas de expiración DEBEN manipular `expires_at` en la base en lugar de simular el reloj de
-  la aplicación.
+- Las pruebas de la sala de espera DEBEN comprobar, como mínimo:
+  - Con capacidad N, M > N usuarios ingresan a la vez: exactamente N accesos vigentes en la base y
+    M−N usuarios en espera.
+  - Accesos concedidos y terminados de forma concurrente nunca superan N.
+  - Un mismo usuario que ingresa varias veces en paralelo obtiene un solo turno.
+  - Apartar sin acceso, o con un acceso vencido, responde 403 y no crea ninguna reserva.
+  - Ingresar a la sala no cambia el estado de ningún asiento, y el vencimiento del acceso no cambia
+    el `expires_at` ni el estado de una reserva existente.
+  - Cambiar la capacidad o la vigencia en la configuración cambia el comportamiento sin cambiar
+    código.
+- Las pruebas de expiración, de reservas y de accesos de la sala, DEBEN manipular `expires_at` y
+  `access_expires_at` en la base en lugar de simular el reloj de la aplicación.
 - Los mocks solo PUEDEN usarse para servicios externos de terceros (por ejemplo, la pasarela de
   pago simulada) y en pruebas unitarias que no tocan la base.
 
@@ -281,7 +308,67 @@ antes de llegar a las pruebas.
 parte de la puerta de calidad de cada fase.
 
 **Justificación**: un mock de la base no reproduce bloqueos, restricciones ni aislamiento
-transaccional, que son justamente lo que garantiza la ausencia de sobreventa.
+transaccional, que son justamente lo que garantiza la ausencia de sobreventa y que la sala nunca
+admita a más usuarios que su capacidad.
+
+### IX. Gestión de demanda y sala de espera virtual
+
+- El sistema DEBE implementar una sala de espera virtual por partido que controle el acceso al
+  proceso de compra (selección y apartado de asientos). Un usuario solo PUEDE apartar asientos con
+  un acceso vigente concedido por la sala; los usuarios que exceden la capacidad DEBEN esperar en
+  la sala, sin llegar a la selección ni al apartado de asientos.
+- La capacidad (accesos vigentes simultáneos por partido) DEBE ser configurable. El valor inicial
+  de diseño es 1 000 usuarios: es un supuesto que DEBE justificarse en el análisis de capacidad del
+  plan (conexiones a PostgreSQL, concurrencia de Lambda y límites de la pasarela de pago) y
+  ajustarse según pruebas de carga y la capacidad real de la infraestructura.
+- La cantidad de accesos vigentes de un partido NUNCA DEBE superar la capacidad, aunque se
+  concedan y terminen accesos de forma concurrente. Este límite DEBE garantizarse en un
+  almacenamiento compartido con operaciones atómicas (PostgreSQL, salvo que el plan justifique otro
+  en Complexity Tracking), no en la memoria de una instancia ni en el frontend. El orden de
+  admisión DEBE ser determinista y basarse en datos persistidos (por defecto, orden de llegada),
+  no en qué instancia atiende cada petición.
+- Un usuario NO DEBE tener más de un turno vigente (en espera o con acceso) por partido; volver a
+  ingresar DEBE devolver el turno existente. Esta regla DEBE estar respaldada por una restricción
+  `UNIQUE` en la base sobre los turnos vigentes, además de la `Idempotency-Key` del Principio III.
+- El acceso concedido DEBE vencer: `access_expires_at` se calcula con `now()` de PostgreSQL en la
+  misma sentencia que concede el acceso, a partir de una duración configurable. El lugar que ocupa
+  en la capacidad DEBE liberarse a más tardar cuando el acceso vence sin haberse usado para apartar,
+  o cuando la reserva creada con él llega a un estado final: ningún lugar queda ocupado más que la
+  vigencia del acceso más los 300 s de la reserva.
+- La corrección NO DEBE depender de un proceso periódico: un acceso con
+  `access_expires_at <= now()` NO DEBE permitir apartar, aunque el proceso que libera lugares y
+  admite al siguiente usuario se haya atrasado. Ese proceso DEBE ser idempotente y seguro de
+  ejecutar en paralelo; su atraso solo PUEDE demorar admisiones, nunca hacer superar la capacidad.
+- La validación del acceso DEBE hacerse en el backend, en `services/`, contra el turno persistido
+  y dentro de la misma transacción que crea la reserva. Sin acceso vigente, la operación DEBE
+  responder 403 (Principio V) indicando el estado del turno, sin crear la reserva.
+- Las operaciones de la sala (ingresar y consultar estado o posición) NO DEBEN bloquear filas de
+  asientos ni de reservas, ni competir con las transacciones de inventario. Sus respuestas DEBEN
+  indicar el estado del turno (en espera, con acceso o terminado, con el motivo), la posición
+  mientras espera, `access_expires_at` y `server_time` en RFC 3339 UTC si tiene acceso, y cuándo
+  volver a consultar (`Retry-After` o un campo equivalente) para que los clientes no saturen la API.
+- La capacidad, la vigencia del acceso y el intervalo de consulta DEBEN leerse de configuración
+  (por partido o por variable de entorno) definida en un único lugar; cambiarlos NO DEBE requerir
+  cambios en la lógica de negocio.
+- La sala NO DEBE alterar la reserva temporal del Principio II: no crea, extiende, acorta ni libera
+  reservas, y comprar exige una reserva `ACTIVE`, no un acceso vigente. El fin de un turno PUEDE
+  depender de la reserva (confirmación o vencimiento), pero la reserva NO DEBE depender de la sala.
+- Ingresar a la sala o recibir acceso NO DEBE crear, bloquear ni prometer asientos: la
+  disponibilidad solo se decide al apartar (Principios I y II). Las respuestas de la sala NO DEBEN
+  afirmar ni insinuar que el usuario tiene entradas aseguradas.
+- La sala complementa, y NO DEBE reemplazar, el throttling de API Gateway (Principio V) ni la
+  garantía de cero sobreventa en la base (Principio I).
+
+**Verificación**: pruebas de la sala del Principio VIII contra PostgreSQL real; revisión del
+análisis de capacidad del plan y del README; revisión de que la capacidad, la vigencia y el
+intervalo de consulta no están fijos en el código; revisión de que la verificación del acceso
+ocurre en `services/` dentro de la transacción que crea la reserva.
+
+**Justificación**: con 200 000 usuarios para 40 000 asientos, dejar que todos lleguen al apartado
+agota las conexiones de la base y multiplica la contención por los mismos asientos. La sala
+convierte la sobrecarga en una fila ordenada y acota la carga que reciben la API, la base y la
+pasarela de pago. Validarla en el backend y mantenerla separada de la reserva evita que un cliente
+modificado se salte la fila y que una falla de la sala comprometa el inventario.
 
 ## Restricciones técnicas
 
@@ -294,12 +381,18 @@ transaccional, que son justamente lo que garantiza la ausencia de sobreventa.
 - **Conexiones en Lambda**: pool por contenedor creado fuera del handler (o RDS Proxy), con
   timeouts explícitos de conexión y de sentencia; el paquete DEBE mantenerse pequeño para limitar
   el arranque en frío.
-- **Infraestructura como código**: AWS SAM (`template.yaml`) DEBE describir las Lambdas, API
-  Gateway, las colas y sus DLQ, el throttling y las trazas.
+- **Sala de espera virtual**: turnos y capacidad persistidos en PostgreSQL, salvo que el plan
+  justifique otro almacenamiento en Complexity Tracking. El proceso que libera lugares y concede
+  accesos se ejecuta en Lambda (programada o disparada por eventos) con los mismos services. Un
+  servicio de sala de espera de terceros solo PUEDE usarse si se justifica en Complexity Tracking y
+  cumple el Principio IX.
+- **Infraestructura como código**: AWS SAM (`template.yaml`) DEBE describir las Lambdas (incluido
+  el proceso de admisión de la sala), API Gateway, las colas y sus DLQ, el throttling, las trazas y
+  la configuración de capacidad, vigencia del acceso e intervalo de consulta de la sala.
 - **Ejecución local**: un solo comando (`docker compose up`) DEBE levantar, listos para usarse,
   PostgreSQL con las migraciones aplicadas, ElasticMQ como SQS local, la API y los procesos en
-  segundo plano (consumidores y expiración). El endpoint de SQS DEBE configurarse por variable de
-  entorno para apuntar a ElasticMQ o a AWS.
+  segundo plano (consumidores, expiración y admisión de la sala). El endpoint de SQS DEBE
+  configurarse por variable de entorno para apuntar a ElasticMQ o a AWS.
 - **Frontend**: opcional; el backend DEBE poder usarse por completo a través de la API.
 
 ## Flujo de trabajo de desarrollo
@@ -328,9 +421,10 @@ transaccional, que son justamente lo que garantiza la ausencia de sobreventa.
      menos.
   6. Qué no se delegó y por qué, con una estimación de cuánto generó la IA.
 - **Entregables del repositorio**: README (cómo levantarlo con un comando, supuestos, decisiones
-  de diseño con las alternativas descartadas, qué quedó fuera y justificación de cualquier
-  lineamiento no cubierto), diagrama de arquitectura, modelo de datos, `contracts/openapi.json` y
-  una colección para probar la API (`.http`, Postman o Bruno).
+  de diseño con las alternativas descartadas, el análisis de capacidad que justifica los límites
+  de la sala de espera, qué quedó fuera y justificación de cualquier lineamiento no cubierto),
+  diagrama de arquitectura, modelo de datos, `contracts/openapi.json` y una colección para probar
+  la API (`.http`, Postman o Bruno).
 
 ## Gobernanza
 
@@ -338,7 +432,7 @@ transaccional, que son justamente lo que garantiza la ausencia de sobreventa.
   agentes (por ejemplo, `CLAUDE.md`). Ante un conflicto, se corrige el otro documento o se enmienda
   primero la constitución.
 - Todo `plan.md` DEBE pasar el Constitution Check principio por principio. Una desviación de los
-  Principios II a VIII DEBE registrarse en Complexity Tracking, con su justificación y la
+  Principios II a IX DEBE registrarse en Complexity Tracking, con su justificación y la
   alternativa más simple descartada, y reflejarse en el README. El Principio I no admite
   excepciones.
 - `/speckit-analyze` DEBE tratar todo conflicto con la constitución como CRÍTICO, y
@@ -352,4 +446,4 @@ transaccional, que son justamente lo que garantiza la ausencia de sobreventa.
 - **Revisión de cumplimiento**: al cerrar cada fase se ejecuta la puerta de calidad y se comprueba
   que los cambios no violan ningún principio; los hallazgos y su corrección se registran en `/ai`.
 
-**Versión**: 1.0.0 | **Ratificada**: 2026-12-10 | **Última enmienda**: 2026-12-10
+**Versión**: 1.1.0 | **Ratificada**: 2026-12-10 | **Última enmienda**: 2026-12-11
